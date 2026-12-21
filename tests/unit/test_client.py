@@ -14,6 +14,7 @@ import copy
 import json
 import time
 import urllib
+from datetime import UTC, datetime
 from unittest import mock
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfoNotFoundError
@@ -34,6 +35,7 @@ from aiotrino.client import (
     TrinoRequest,
     TrinoResult,
     _DelayExponential,
+    _parse_retry_after_header,
     _retry_with,
     _RetryWithExponentialBackoff,
 )
@@ -624,6 +626,30 @@ async def test_extra_credential_value_object(mock_get_and_post):
     assert headers[constants.HEADER_EXTRA_CREDENTIAL] == "foo=changed"
 
 
+@pytest.fixture
+def recorded_sleeps(monkeypatch):
+    """Replace the retry back-off sleep with a recorder, so retry tests don't wait."""
+    sleeps = []
+
+    async def record(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr("aiotrino.client.sleep", record)
+    return sleeps
+
+
+@pytest.fixture
+def frozen_now(monkeypatch):
+    """Freeze the client's clock at 2026-12-11 12:00:00 UTC."""
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 11, 12, 0, 0, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr("aiotrino.client.datetime", FrozenDatetime)
+
+
 class RetryRecorder:
     def __init__(self, error=None, result=None):
         self.__name__ = "RetryRecorder"
@@ -651,9 +677,14 @@ class RetryRecorder:
         (502, 3),
         (503, 3),
         (504, 3),
+        (520, 3),
+        (521, 3),
+        (522, 3),
+        (523, 3),
+        (524, 3),
     ],
 )
-async def test_5XX_error_retry(status_code, attempts, monkeypatch):
+async def test_5XX_error_retry(status_code, attempts, recorded_sleeps, monkeypatch):
     http_resp = create_response()
     http_resp.status = status_code
 
@@ -676,14 +707,25 @@ async def test_5XX_error_retry(status_code, attempts, monkeypatch):
     assert post_retry.retry_count == attempts
 
     await req.get("URL")
-    assert post_retry.retry_count == attempts
+    assert get_retry.retry_count == attempts
+
+    assert len(recorded_sleeps) == 2 * (attempts - 1)
 
 
-@pytest.mark.asyncio
-async def test_429_error_retry(monkeypatch):
+@pytest.mark.parametrize(
+    "retry_after, expected_sleep",
+    [
+        (2, 2),
+        ("2", 2),
+        ("Fri, 11 Dec 2026 12:00:10 GMT", 10),
+        ("Fri, 11 Dec 2026 11:59:50 GMT", 0),
+    ],
+)
+@pytest.mark.usefixtures("frozen_now")
+async def test_429_error_retry(monkeypatch, recorded_sleeps, retry_after, expected_sleep):
     http_resp = create_response()
     http_resp.status = 429
-    http_resp._headers = {"Retry-After": 1}
+    http_resp._headers = {"Retry-After": retry_after}
 
     post_retry = RetryRecorder(result=http_resp)
     monkeypatch.setattr(TrinoRequest.http.ClientSession, "post", post_retry)
@@ -701,14 +743,74 @@ async def test_429_error_retry(monkeypatch):
     )
 
     await req.post("URL")
-    assert post_retry.retry_count == 3
+    assert post_retry.retry_count == req.max_attempts
 
     await req.get("URL")
+    assert get_retry.retry_count == req.max_attempts
+
+    assert recorded_sleeps == [expected_sleep] * ((req.max_attempts - 1) * 2)
+
+
+@pytest.mark.parametrize("retry_after", ["", "invalid", "1.5", "Fri Dec 11 12:00:10 2026"])
+async def test_429_error_retry_with_unsupported_retry_after(monkeypatch, recorded_sleeps, retry_after):
+    http_resp = create_response()
+    http_resp.status = 429
+    http_resp._headers = {"Retry-After": retry_after}
+
+    post_retry = RetryRecorder(result=http_resp)
+    monkeypatch.setattr(TrinoRequest.http.ClientSession, "post", post_retry)
+
+    req = TrinoRequest(
+        host="coordinator",
+        port=8080,
+        client_session=ClientSession(user="test"),
+        max_attempts=3,
+        handle_retry=_RetryWithExponentialBackoff(base=1, jitter=False),
+    )
+
+    response = await req.post("URL")
+    assert response.status == 429
     assert post_retry.retry_count == 3
+    assert recorded_sleeps == [2, 4]
+
+
+@pytest.mark.usefixtures("recorded_sleeps")
+async def test_502_after_error_does_not_raise(monkeypatch):
+    first_attempt = True
+
+    async def mock_post(*args, **kwargs):
+        nonlocal first_attempt
+        if first_attempt:
+            first_attempt = False
+            raise TrinoRequest.HTTP_EXCEPTIONS[0]()
+        resp = create_response()
+        resp.status = 502
+        return resp
+
+    monkeypatch.setattr(TrinoRequest.http.ClientSession, "post", mock_post)
+
+    req = TrinoRequest(
+        host="coordinator",
+        port=8080,
+        client_session=ClientSession(user="test"),
+        max_attempts=2,
+    )
+
+    resp = await req.post("URL")
+    assert resp.status == 502
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status_code", [501])
+@pytest.mark.parametrize(
+    "status_code",
+    [
+        501,
+        # Cloudflare TLS/configuration errors not treated as transient
+        525,
+        526,
+        530,
+    ],
+)
 async def test_error_no_retry(status_code, monkeypatch):
     http_resp = create_response()
     http_resp.status = status_code
@@ -732,7 +834,7 @@ async def test_error_no_retry(status_code, monkeypatch):
     assert post_retry.retry_count == 1
 
     await req.get("URL")
-    assert post_retry.retry_count == 1
+    assert get_retry.retry_count == 1
 
 
 class FakeGatewayResponse:
@@ -834,7 +936,7 @@ class SomeException(Exception):
     pass
 
 
-async def test_retry_with():
+async def test_retry_with(recorded_sleeps):
     max_attempts = 3
     with_retry = _retry_with(
         handle_retry=_RetryWithExponentialBackoff(),
@@ -854,9 +956,20 @@ async def test_retry_with():
                 return
             raise SomeException(self.attempt)
 
-    await with_retry(FailerUntil(2).__call__)()
-    with pytest.raises(SomeException):
-        await with_retry(FailerUntil(3).__call__)()
+    # succeeds on the last attempt: waits after each of the two failed attempts
+    succeeding = FailerUntil(2)
+    await with_retry(succeeding.__call__)()
+    assert succeeding.attempt == max_attempts
+    assert len(recorded_sleeps) == 2
+
+    recorded_sleeps.clear()
+
+    # fails on every attempt: raises the last exception, without waiting after the last attempt
+    failing = FailerUntil(3)
+    with pytest.raises(SomeException, match="3"):
+        await with_retry(failing.__call__)()
+    assert failing.attempt == max_attempts
+    assert len(recorded_sleeps) == max_attempts - 1
 
 
 def assert_headers_with_roles(headers: dict[str, str], roles: str | None):
@@ -1110,3 +1223,21 @@ async def test_stats_callback_cannot_mutate_query_stats():
         {"queryId": "q1", "state": "MUTATED", "rootStage": {"stageId": "0", "subStages": [{"stageId": "999"}]}}
     ]
     assert query.stats == original
+
+
+@pytest.mark.parametrize("retry_after,expected", [(0, 0), (7, 7), ("0", 0), ("7", 7)])
+def test_parse_retry_after_header_delay_seconds(retry_after, expected):
+    assert _parse_retry_after_header(retry_after) == expected
+
+
+@pytest.mark.parametrize(
+    "retry_after,expected",
+    [
+        ("Fri, 11 Dec 2026 12:00:10 GMT", 10),
+        ("Fri, 11 Dec 2026 12:00:00 GMT", 0),
+        ("Fri, 11 Dec 2026 11:59:50 GMT", 0),
+    ],
+)
+@pytest.mark.usefixtures("frozen_now")
+def test_parse_retry_after_header_http_date(retry_after, expected):
+    assert _parse_retry_after_header(retry_after) == expected

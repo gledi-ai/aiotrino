@@ -27,7 +27,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from decimal import Decimal
 from threading import Lock
-from time import time
+from time import localtime, time
 from typing import Any, NamedTuple
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -772,9 +772,6 @@ class Cursor:
 
         return [DescribeOutput.from_row(x) async for x in result]
 
-    def genall(self):
-        return self._query.result
-
     async def fetchall(self) -> list[list[Any]]:
         return [row async for row in aiter(self.fetchone, None)]
 
@@ -826,7 +823,7 @@ TimestampFromTicks = datetime.datetime.fromtimestamp
 
 
 def TimeFromTicks(ticks):
-    return datetime.time(*datetime.localtime(ticks)[3:6])
+    return Time(*localtime(ticks)[3:6])
 
 
 def Binary(value):
