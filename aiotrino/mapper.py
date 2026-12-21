@@ -103,9 +103,6 @@ class TimeValueMapper(ValueMapper[time]):
             .to_python_type()
         )
 
-    def _add_second(self, time_value: time) -> time:
-        return (datetime.combine(datetime(1, 1, 1), time_value) + timedelta(seconds=1)).time()
-
 
 class TimeWithTimeZoneValueMapper(TimeValueMapper):
     def map(self, value: Any) -> time | None:

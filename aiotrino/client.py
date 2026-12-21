@@ -53,7 +53,7 @@ from abc import abstractmethod
 from asyncio import sleep
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from typing import Any, Literal, TypedDict, cast
@@ -702,8 +702,7 @@ class TrinoRequest:
             self._handle_retry,
             handled_exceptions=self._exceptions,
             conditions=(
-                # need retry when there is no exception but the status code is 429, 502, 503, or 504
-                lambda response: getattr(response, "status", None) in (429, 502, 503, 504),
+                _is_possibly_transient_error,
                 _is_empty_statement_response,
             ),
             max_attempts=self._max_attempts,
@@ -1221,6 +1220,11 @@ async def _any_condition(conditions, result) -> bool:
     return False
 
 
+def _is_possibly_transient_error(response) -> bool:
+    # 520 to 524 are Cloudflare errors
+    return getattr(response, "status", None) in (429, 502, 503, 504, 520, 521, 522, 523, 524)
+
+
 async def _is_empty_statement_response(response) -> bool:
     """The coordinator occasionally returns 200 with an empty body under load (trino-python-client #603).
 
@@ -1242,21 +1246,26 @@ def _retry_with(handle_retry, handled_exceptions, conditions, max_attempts):
             error = None
             result = None
             for attempt in range(1, max_attempts + 1):
+                last_attempt = attempt == max_attempts
                 try:
                     result = await func(*args, **kwargs)
+                    error = None
                     if await _any_condition(conditions, result):
-                        if result.status == 429 and "Retry-After" in result.headers:
-                            retry_after = _parse_retry_after_header(result.headers.get("Retry-After"))
-                            handle_retry_sleep = _RetryAfterSleep(retry_after)
-                            await handle_retry_sleep.retry()
-                        else:
-                            await handle_retry.retry(func, args, kwargs, None, attempt)
+                        if not last_attempt:
+                            retry_after = None
+                            if result.status == 429 and "Retry-After" in result.headers:
+                                retry_after = _parse_retry_after_header(result.headers.get("Retry-After"))
+                            if retry_after is not None:
+                                await _RetryAfterSleep(retry_after).retry()
+                            else:
+                                await handle_retry.retry(func, args, kwargs, None, attempt)
                         continue
                     return result
                 except Exception as err:
                     error = err
                     if any(isinstance(err, exc) for exc in handled_exceptions):
-                        await handle_retry.retry(func, args, kwargs, err, attempt)
+                        if not last_attempt:
+                            await handle_retry.retry(func, args, kwargs, err, attempt)
                         continue
                     break
             logger.info("failed after %s attempts", attempt)
@@ -1270,13 +1279,18 @@ def _retry_with(handle_retry, handled_exceptions, conditions, max_attempts):
 
 
 def _parse_retry_after_header(retry_after):
+    """Return the delay in seconds, or None if the value can't be parsed."""
     if isinstance(retry_after, int):
         return retry_after
     if isinstance(retry_after, str) and retry_after.isdigit():
         return int(retry_after)
-    retry_date = parsedate_to_datetime(retry_after)
-    now = datetime.utcnow()
-    return (retry_date - now).total_seconds()
+    try:
+        retry_date = parsedate_to_datetime(retry_after)
+        return max(0, (retry_date - datetime.now(UTC)).total_seconds())
+    except (TypeError, ValueError):
+        # TypeError comes from dates without a time zone
+        logger.debug("ignoring unsupported Retry-After value: %s", retry_after)
+        return None
 
 
 # Trino Spooled protocol transfer objects

@@ -9,6 +9,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import datetime
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -18,7 +19,7 @@ import aiotrino.exceptions
 from aiotrino import constants
 from aiotrino.auth import BasicAuthentication
 from aiotrino.client import TrinoStatus
-from aiotrino.dbapi import Binary, Connection, Cursor, connect
+from aiotrino.dbapi import Binary, Connection, Cursor, TimeFromTicks, connect
 
 
 class aiter_mock:
@@ -302,3 +303,11 @@ def test_format_prepared_param_binary(value, expected):
     cursor = Cursor.__new__(Cursor)
     assert cursor._format_prepared_param(value) == expected
     assert cursor._format_prepared_param(Binary(value)) == expected
+
+
+# Whole seconds only because TimeFromTicks drops the fractional part.
+@pytest.mark.parametrize("ticks", [0, 1, 1735689600, 2147483647])
+def test_time_from_ticks(ticks):
+    result = TimeFromTicks(ticks)
+    assert isinstance(result, datetime.time)
+    assert result == datetime.datetime.fromtimestamp(ticks).time()
