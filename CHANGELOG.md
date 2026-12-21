@@ -3,6 +3,17 @@
 All notable changes to aiotrino-patched since it was forked from
 [mvanderlee/aiotrino](https://github.com/mvanderlee/aiotrino).
 
+## [0.9.0] - 2026-12-21
+
+### Breaking Changes
+
+- **dbapi:** remove Cursor.genall
+
+### Features
+
+- **client:** Catch up with trino-python-client 0.341.0
+- **dbapi:** Remove Cursor.genall
+
 ## [0.8.0] - 2026-11-12
 
 ### Breaking Changes
