@@ -772,9 +772,6 @@ class Cursor:
 
         return [DescribeOutput.from_row(x) async for x in result]
 
-    def genall(self):
-        return self._query.result
-
     async def fetchall(self) -> list[list[Any]]:
         return [row async for row in aiter(self.fetchone, None)]
 

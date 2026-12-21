@@ -119,7 +119,7 @@ async def test_select_query(trino_connection: Connection):
 async def test_select_query_result_iteration(trino_connection: Connection):
     async with await trino_connection.cursor() as cur0:
         await cur0.execute("SELECT custkey FROM tpch.sf1.customer LIMIT 10")
-        rows0 = [row async for row in cur0.genall()]
+        rows0 = [row async for row in cur0]
 
     async with await trino_connection.cursor() as cur1:
         await cur1.execute("SELECT custkey FROM tpch.sf1.customer LIMIT 10")
